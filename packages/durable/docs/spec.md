@@ -3170,6 +3170,7 @@ Admission and terminal transitions:
 | run answers with `onYield` tasks | stays `placed` until they are terminal, then as above or a continuation | keep `run` with `run.yield` (section 8.3) |
 | run fails or its task aborts | input `unanswered`, with reason; `done` with the answer when it ends in `yield` | remove `run`; inbox per `afterFailedRun` below |
 | tool round reaches `maxTurns` | input `unanswered`, reason `turn_limit` | as a failed run |
+| second tool round in a row of an answer cut off at its output limit | input `unanswered`, reason `output_limit` | as a failed run |
 | withdraw queued item | `unanswered`, reason `aborted` | remove inbox item |
 | stale head write | `unanswered`, reason `stale` | remove inbox item |
 
@@ -3214,16 +3215,16 @@ anything to answer is checked when the run's generation prepares (section 8.3),
 not at admission: a context that does not end in a user message or tool results,
 system messages aside, ends the run without a request, `unanswered` with
 `nothing_to_answer`. An answer cut off at its output limit (`length`) is an
-answer, so a text answer is not continued; one with tool calls is, because its
-calls never ran and the context ends in their synthesized `missing_result`
-error results (section 2.1). A host offers continue while the conversation is
+answer when it has only text, so it is not continued; one with tool calls starts
+a tool round that runs none of them (section 8.3), and a run that such rounds
+end (`output_limit`) is continued on their error results. A host offers continue while the conversation is
 idle and `pi.live.runFailure` is set (section 8.2); a stale failure (one a later
 run started in its commit kept) settles `nothing_to_answer`. Each continue starts
 a run with its own turn budget.
 
 `settings.afterFailedRun` decides what a run that fails with `model_error`,
-`no_model`, `interrupted`, `restart_limit`, `nothing_to_answer`, or
-`turn_limit` does with the inputs queued behind it, in the commit that settles its
+`no_model`, `interrupted`, `restart_limit`, `nothing_to_answer`,
+`turn_limit`, or `output_limit` does with the inputs queued behind it, in the commit that settles its
 own inputs: `keep` (the default) leaves them queued; `continue` applies the
 final boundary, so the next run starts with them, as after an answer;
 `withdraw` settles them `unanswered` with reason `run_failed`, keeping queued
@@ -4704,7 +4705,8 @@ durable partial output. Completed, failed, and aborted tool terminal outcomes
 retain their tool-result entry ID for the generation's `tools` phase.
 
 Error results the Harness writes itself set `isError` and carry an `error`
-diagnostic with one of the codes `tool_unavailable`, `invalid_arguments`,
+diagnostic with one of the codes `tool_unavailable`, `truncated_call` (a call
+of an answer cut off at its output limit, section 8.3), `invalid_arguments`,
 `blocked`, `interrupted`, `abandoned`, `restart_limit` (section 5.4),
 `aborted`, `invalid_park` (a park or gate sleep that breaks a rule), or
 `tool_error` (a throw from `execute()`)
@@ -5191,6 +5193,8 @@ type LiveState = {
     /** Placed inputs, settled when the run ends; `[]` once it answered and waits for its after-run tasks. */
     inputs: SubmissionId[];
     turns: number;
+    /** Newest tool rounds in a row whose answer was cut off at its output limit (section 8.5); absent when none. */
+    truncatedRounds?: number;
     /**
      * The run's first entry, where `afterRun` hooks start reading (section 8.3): the first one the boundary that
      * started it placed, a write's or an input's; a continue's `runFailure.first`; otherwise the run's first
@@ -5293,7 +5297,8 @@ type RunFailure = {
     | "interrupted"
     | "restart_limit"
     | "nothing_to_answer"
-    | "turn_limit";
+    | "turn_limit"
+    | "output_limit";
   /**
    * `model_error`: the error text; `no_model`: which model is missing; `faulted`: the error message; `orphaned`: why
    * the task could not run (`missing_task`, `task_too_old`, `migration_failed`); `interrupted` and `restart_limit`:
@@ -5403,6 +5408,7 @@ that settles its inputs `unanswered`:
 | `restart_limit` | its generation was cut off `restartLimit` times in a row (section 5.4), also while an interrupted request was charged; `detail` says in which phase | `restart_limit` with the text |
 | `nothing_to_answer` | its generation found a context that does not end in a user message or tool results, system messages aside, such as a continue after an answer (section 8.3); no `detail` | `nothing_to_answer` |
 | `turn_limit` | a tool round reached the conversation's `maxTurns` and ran its tools (section 8.5); `detail` is the run's count, `"1 turn"` or `"N turns"` | `turn_limit` with the count |
+| `output_limit` | two answers in a row were cut off at their output limit (`length`) with tool calls, which did not run (section 8.5); no `detail` | `output_limit` |
 
 The next commit that starts a run removes it. A run started in the same commit,
 the queue's next run under `afterFailedRun: "continue"` (section 6) or after a
@@ -5516,8 +5522,8 @@ The run's inputs live in `pi.live.run`, not in the task input.
   aside (it is empty, or ends in an answer, as for a continue after one), the
   run fails with `nothing_to_answer` before any section is rendered or request
   sent. Only roles count: a `length` answer with only text ends the context,
-  while one with tool calls is followed by the error results synthesized for
-  its calls (section 2.1), so a continue answers those. Otherwise one commit appends
+  while one with tool calls is followed by the error results of its calls, so a
+  continue answers those. Otherwise one commit appends
   the planned `pi.system` entry, if any, and moves to `request` with the new tail as
   `cutoff`, the agent's model and thinking level, and the settings' stream
   options. These stay fixed for this request attempt; a retry prepares again. `compacted` carries over to
@@ -5592,7 +5598,7 @@ The run's inputs live in `pi.live.run`, not in the task input.
 - Before classifying, the handler stops the partial throttle and awaits any
   partial commit in flight, so no stale partial lands after the outcome. The
   terminal message is classified in one commit that also clears the partial:
-  - `stop`/`length`: before the commit, the `onYield` chain runs; the first
+  - `stop`, or `length` without tool calls: before the commit, the `onYield` chain runs; the first
     result wins. When it is `{ tasks }` and a requested task passes the
     checks below, the commit appends the answer, keeps `run` with its inputs
     open, records `run.yield = { answer, tasks }`, removes `generation`,
@@ -5603,8 +5609,8 @@ The run's inputs live in `pi.live.run`, not in the task input.
     boundary (section 6). With a continuation and no selected user item or
     reset, it appends a `pi.user` entry with the continuation content, creates a
     successor generation, and hands it `pi.live.run`, keeping the inputs open and
-    setting its `turns` to `0`: each stretch a continuation starts gets the whole
-    turn budget, and bounding `onYield` loops is the extension's job (it reads
+    setting its `turns` to `0` and removing its `truncatedRounds`: each stretch a
+    continuation starts gets the whole turn budget, and bounding `onYield` loops is the extension's job (it reads
     `pi.live.run.turns` and `pi.agent.maxTurns` with `api.snapshot`). The chain runs
     whatever the count.
     Otherwise it settles the run's inputs `done`, removes `run` and
@@ -5619,7 +5625,7 @@ The run's inputs live in `pi.live.run`, not in the task input.
     `generation`, applies no boundary, and moves to `finish` with
     `{ reason: "answer", first, answer, last }`: `first` is `run.first`, or the
     answer when the run has none, and `answer` and `last` are the answer.
-  - `toolUse` with at least one tool call: the commit appends the assistant
+  - `toolUse` or `length` with at least one tool call: the commit appends the assistant
     entry and starts the tool round described below, moving to `waiting` in the
     `tools` phase. A `toolUse` message without calls is classified like `stop`.
   - `error` that pi-ai `isContextOverflow()` recognizes, while the
@@ -5712,7 +5718,12 @@ A tool round starts in the commit that appends the tool-calling answer:
 2. Every call gets a `pi.tool` task owned by the generation, in call order, with
    input `{ assistant, callId }`, plus `unoffered: true` (also on its slot) for a
    call to a tool not offered, which settles `tool_unavailable` without resolving
-   the name (section 8.4). The round is sequential when the settings'
+   the name (section 8.4). When the answer was cut off at its output limit
+   (`length`), every other call's input carries `truncated: true` instead: its
+   arguments may be incomplete even when they are valid, so its task settles
+   `truncated_call` without running anything, through `afterTool` like any
+   result, and the model can make the call again. Such a round is parallel. Any
+   other round is sequential when the settings'
    `toolExecution`, read as the round starts, is `sequential` or any offered called
    tool, resolved from the phase's agent as the tool task resolves it (section
    7.3), has `executionMode: "sequential"`: then only the first call gets its
@@ -5723,13 +5734,14 @@ A tool round starts in the commit that appends the tool-calling answer:
 3. The generation commits `waiting` on its tool tasks with `allSettled` and the
    `tools` checkpoint (section 8.5); `pi.live.run` stays with it.
 4. `pi.live.tools` receives the round's slots (section 8.2), `generation` is
-   removed, and `pi.live.run.turns` grows by one; a run without `first` gets the
-   tool-calling answer as its first entry.
+   removed, and `pi.live.run.turns` grows by one, as does `run.truncatedRounds`
+   for an answer cut off at its output limit, which any other round removes; a run
+   without `first` gets the tool-calling answer as its first entry.
 
 Input and continue submissions settle `unanswered` with one of these reasons:
 `no_model`, `model_error` (detail: provider error text), `nothing_to_answer`,
-`turn_limit` (detail: the turn count, section 8.5), `aborted`, `faulted` (detail: error message), or an orphaning blocked reason
-(section 5.4). Fault and orphan
+`turn_limit` (detail: the turn count, section 8.5), `output_limit`, `aborted`,
+`faulted` (detail: error message), or an orphaning blocked reason (section 5.4). Fault and orphan
 settlement convert a committed partial into an aborted `pi.assistant` entry,
 like the abort handler.
 
@@ -5737,7 +5749,7 @@ like the abort handler.
 
 ```ts
 type ToolTaskInput =
-  | { kind: "model"; assistant: EntryId; callId: string }
+  | { kind: "model"; assistant: EntryId; callId: string; unoffered?: true; truncated?: true }
   | { kind: "nested"; parent: TaskId; parentCallId: string; key: string; call: ToolCall; progress?: false };
 type ToolTaskCheckpoint =
   | { phase: "call" }
@@ -5748,11 +5760,12 @@ type ToolTaskCheckpoint =
 type ToolTaskResult = { kind: "model"; entryId: EntryId; control?: ToolControl } | { kind: "nested" };
 ```
 
-`pi.tool` is version 5 and starts at `{ phase: "call" }`; `migrate` gives a
+`pi.tool` is version 6 and starts at `{ phase: "call" }`; `migrate` gives a
 version 1 input `kind: "model"` and keeps a version 2 input (version 3 added
 `unoffered`) and older checkpoints (version 4 added `parked` and the optional
 fields of `execute`; version 5 the nested input's `namespace` and the checkpoints'
-`tool`), and readers treat a terminal result without `kind` as a
+`tool`; version 6 `truncated`, which an older Harness would ignore and run the
+call), and readers treat a terminal result without `kind` as a
 model-issued call's. A call flagged `unoffered` resolves no tool: `call` settles
 it `tool_unavailable` and the abort handler does too. A model-issued call's input stays small
 because the terminal record keeps it; the call is read from the assistant
@@ -5778,8 +5791,8 @@ Below, `{ entryId }` is a model-issued call's result.
   checkpoint is `execute`; a safe rerun sets it `running` again. The
   same handler executes the tool, runs the `afterTool` chain, and commits the
   result; it builds `api.env` with `HarnessOptions.env` right before executing
-  (section 2.2). A tool that does not resolve, invalid arguments, or a block
-  runs the `afterTool` chain on the corresponding error result and commits it
+  (section 2.2). A call flagged `truncated`, a tool that does not resolve,
+  invalid arguments, or a block runs the `afterTool` chain on the corresponding error result and commits it
   instead, without intent.
 - When `execute()` returns a `ToolPark` (section 7.3), the handler closes the
   call's nested-call admission and lets admitted commits land, stops the
@@ -5857,7 +5870,8 @@ Below, `{ entryId }` is a model-issued call's result.
 - Every result the task writes passes the `afterTool` chain: the slot is read
   before the result commit, since hooks run outside commits, and does not change
   while the tool does not run. A result the Harness wrote itself is then bounded
-  with the tool's output limits (the defaults when it did not resolve), gets a
+  with the tool's output limits (the defaults when it did not resolve or the
+  call is flagged `truncated`), gets a
   truncation diagnostic when that dropped content (a slot's truncation
   diagnostic stays only while the hooks keep its output), and loses any
   `structuredOutput`, except that a nested call the chain turns into a success
@@ -5908,6 +5922,10 @@ the tool records with `runtime.getTask()` and commits once:
   count), `runFailure` records it, `afterFailedRun` decides the queued items, and
   the generation still completes with `{ entryId }`. A continue resumes it on the
   round's results (section 6).
+- Otherwise, when the run's `truncatedRounds` reached two, the run ends the same way
+  with `output_limit`, without a detail: each cut-off answer may cost a full
+  output budget, so the model gets one chance to make its calls again. Like
+  `turns`, the count goes on when steers join the run between the two.
 - Otherwise it removes `tools` and applies the `postTools` boundary. When that
   boundary placed a queued reset, which wins over a handoff written before it,
   the run's inputs settle `unanswered` with `reset` and selected user items

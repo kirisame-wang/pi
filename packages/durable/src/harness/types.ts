@@ -119,8 +119,8 @@ export type SubmissionDraft = {
 			 * Start a run on the context as it is, without a user message. Only when idle: a busy conversation rejects it with
 			 * `ConversationBusy`, and it never queues. Items kept in `pi.inbox` are placed first and join the run. A context
 			 * with nothing to answer (empty, or ending in an answer, also a text answer cut off at its output limit) ends the
-			 * run without a request, `unanswered` with `nothing_to_answer`. A cut-off answer with tool calls is continued:
-			 * its calls never ran, and the context ends in their error results (`missing_result`).
+			 * run without a request, `unanswered` with `nothing_to_answer`. A run that cut-off answers with tool calls ended
+			 * (`output_limit`) is continued: the context ends in their calls' error results.
 			 */
 			readonly type: "continue";
 			readonly content?: never;
@@ -776,7 +776,7 @@ export type HarnessSettings = {
 	readonly documentRetentionMs?: number;
 	/**
 	 * What a run that fails (`model_error`, `no_model`, `interrupted`, `restart_limit`, `nothing_to_answer`,
-	 * `turn_limit`) does with the inputs queued behind it: `keep` leaves them queued until the next input or queued write, `continue` starts the
+	 * `turn_limit`, `output_limit`) does with the inputs queued behind it: `keep` leaves them queued until the next input or queued write, `continue` starts the
 	 * next run with them, as an answer would, and `withdraw` settles them `unanswered` with reason `run_failed`. Default
 	 * `keep`.
 	 */
@@ -794,7 +794,7 @@ export type HarnessSettings = {
 
 /**
  * What a failed run does with the inputs queued behind it (`HarnessSettings.afterFailedRun`): a run that ends with
- * `model_error`, `no_model`, `interrupted`, `restart_limit`, `nothing_to_answer`, or `turn_limit`.
+ * `model_error`, `no_model`, `interrupted`, `restart_limit`, `nothing_to_answer`, `turn_limit`, or `output_limit`.
  */
 export type AfterFailedRun = "keep" | "continue" | "withdraw";
 
@@ -1233,8 +1233,8 @@ export interface ToolHooks {
 	/**
 	 * Before the result is committed; replaces the result. Runs on every result the tool task writes: an executed
 	 * call's, and the error results the Harness writes itself, told apart by their diagnostic code: a tool that does not
-	 * resolve (`tool_unavailable`), invalid arguments (`invalid_arguments`, with `call.arguments` as the model sent
-	 * them), a block (`blocked`), and, rebuilt from the call's partial output, an interruption (`interrupted`), the
+	 * resolve (`tool_unavailable`), a call of an answer cut off at its output limit (`truncated_call`), invalid
+	 * arguments (`invalid_arguments`, with `call.arguments` as the model sent them), a block (`blocked`), and, rebuilt from the call's partial output, an interruption (`interrupted`), the
 	 * restart limit (`restart_limit`), and an abort (`aborted`, `abandoned`). Once the task was cut off more than
 	 * `settings.restartLimit` times the hooks no longer run, since they may be what cuts it off, nor in the last attempt
 	 * the scheduler gives an abort handler (restarts at the limit minus one). A result's `structuredOutput` is dropped

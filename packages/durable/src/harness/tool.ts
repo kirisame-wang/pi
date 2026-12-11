@@ -82,6 +82,8 @@ export type ToolTaskInput =
 			callId: string;
 			/** A call to a tool its request did not offer: settles `tool_unavailable` without resolving the name. */
 			unoffered?: true;
+			/** An offered call of an answer cut off at its output limit: settles `truncated_call` without running. */
+			truncated?: true;
 	  }
 	| {
 			kind: "nested";
@@ -170,11 +172,12 @@ type Content = (TextContent | ImageContent)[];
  */
 export const ToolTask = defineTask<ToolTaskInput, ToolTaskCheckpoint, ToolTaskResult, ToolHooks>({
 	name: "pi.tool",
-	version: 5,
+	version: 6,
 	initial: () => ({ phase: "call" }),
 	// Version 1 had only model-issued calls, without `kind`; version 3 added `unoffered`, absent in version 2 inputs;
 	// version 4 added `parked` and the optional fields of `execute`, absent in older checkpoints; version 5 added the
-	// nested input's `namespace` and the checkpoints' `tool`, absent in older ones.
+	// nested input's `namespace` and the checkpoints' `tool`, absent in older ones; version 6 added `truncated`, absent
+	// in older inputs, which a version 5 Harness would ignore and run the call.
 	migrate: (input, checkpoint, fromVersion) => ({
 		input:
 			fromVersion === 1
@@ -186,6 +189,10 @@ export const ToolTask = defineTask<ToolTaskInput, ToolTaskCheckpoint, ToolTaskRe
 		call: async (task, runtime, context) => {
 			const made = await readCall(runtime, task.input, context);
 			if (cutOffTooOften(task, runtime)) return endCutOff(runtime, task, made, context);
+			if (task.input.kind === "model" && task.input.truncated === true) {
+				const message = `Tool ${made.name} was not run: the answer reached its output limit, so the call's arguments may be cut off. Make the call again with complete arguments.`;
+				return reject(runtime, task.input, made, undefined, harnessError("truncated_call", message), context);
+			}
 			const tool = isUnoffered(task.input) ? undefined : await resolveTool(runtime, task.input, made.name, context);
 			if (tool === undefined) {
 				const missing = await missingTool(runtime, task.input, made.name, context);
@@ -430,8 +437,9 @@ async function endCutOff(
 }
 
 /**
- * Settle a result the Harness decided in the `call` phase, without running the tool: the tool did not resolve, the
- * arguments are invalid, or `beforeTool` blocked the call. `afterTool` applies as to an executed call's result.
+ * Settle a result the Harness decided in the `call` phase, without running the tool: the call is of an answer cut off
+ * at its output limit, the tool did not resolve, the arguments are invalid, or `beforeTool` blocked the call.
+ * `afterTool` applies as to an executed call's result.
  */
 async function reject(
 	runtime: Runtime,

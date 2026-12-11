@@ -105,7 +105,9 @@ export type CompactionFailure = {
  *   cut off during counts as a failed attempt first, so this ends one whose charge itself keeps failing;
  * - `nothing_to_answer`: the context did not end in a user message or tool results (empty, or ending in an answer), so
  *   no request was sent, as for a continue after an answer;
- * - `turn_limit`: a tool round reached the conversation's `maxTurns`; a continue resumes on its results.
+ * - `turn_limit`: a tool round reached the conversation's `maxTurns`; a continue resumes on its results;
+ * - `output_limit`: two answers in a row were cut off at their output limit with tool calls, which did not run; a
+ *   continue resumes on their error results.
  */
 export type RunFailureReason =
 	| "model_error"
@@ -117,7 +119,8 @@ export type RunFailureReason =
 	| "interrupted"
 	| "restart_limit"
 	| "nothing_to_answer"
-	| "turn_limit";
+	| "turn_limit"
+	| "output_limit";
 
 /** The newest run that ended without an answer (spec §8.2). */
 export type RunFailure = {
@@ -144,6 +147,11 @@ export type LiveRun = {
 	inputs: SubmissionId[];
 	/** Tool rounds so far, which `AgentState.maxTurns` bounds; an `onYield` continuation starts the count over. */
 	turns: number;
+	/**
+	 * Newest tool rounds in a row whose answer was cut off at its output limit (`output_limit`); absent when the newest
+	 * was complete, and after an `onYield` continuation.
+	 */
+	truncatedRounds?: number;
 	/**
 	 * The run's first entry: the first one the boundary that started it placed, a continue's the failed run's it
 	 * continues; otherwise its first tool-calling answer. A run started before it was recorded may lack it; `afterRun`

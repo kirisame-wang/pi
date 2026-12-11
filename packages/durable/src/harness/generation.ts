@@ -372,7 +372,13 @@ export const GenerationTask = defineTask<GenerationInput, GenerationCheckpoint, 
 			await runtime.commit(async (tx): Promise<Next> => {
 				const live = await tx.doc(LiveDoc, runtime.conversationId);
 				const slot = live.tools?.find((slot) => slot.callId === next && slot.taskId === undefined);
-				const taskId = await createToolTask(tx, runtime, assistant, next, slot?.unoffered);
+				const taskId = await createToolTask(
+					tx,
+					runtime,
+					assistant,
+					next,
+					slot?.unoffered === true ? { unoffered: true } : {},
+				);
 				if (slot !== undefined) slot.taskId = taskId;
 				const checkpoint: GenerationCheckpoint = {
 					phase: "tools",
@@ -499,17 +505,17 @@ async function readCalls(
 	return callIds.flatMap((id) => calls.filter((call) => call.id === id).slice(0, 1));
 }
 
-/** A tool task for call `callId`, owned by the generation; `unoffered` for a call to a tool its request did not offer. */
+/** A tool task for call `callId`, owned by the generation; `flags` for a call that must not run (`ToolTaskInput`). */
 function createToolTask(
 	tx: Tx,
 	runtime: Runtime,
 	assistant: EntryId,
 	callId: string,
-	unoffered: true | undefined,
+	flags: { readonly unoffered?: true; readonly truncated?: true },
 ): Promise<TaskId<ToolTaskResult>> {
 	return tx.createTask(
 		ToolTask,
-		{ kind: "model", assistant, callId, ...(unoffered === undefined ? {} : { unoffered }) },
+		{ kind: "model", assistant, callId, ...flags },
 		{ ownership: { kind: "task", taskId: runtime.taskId } },
 	);
 }
@@ -861,7 +867,8 @@ async function classify(
 	}
 	await runtime.hooks.each("afterResponse", (hook) => hook(message, runtime, context));
 	const calls = message.content.filter((content): content is ToolCall => content.type === "toolCall");
-	if (message.stopReason === "toolUse" && calls.length > 0) {
+	// The calls of an answer cut off at its output limit are answered too, with errors, so the model can make them again.
+	if ((message.stopReason === "toolUse" || message.stopReason === "length") && calls.length > 0) {
 		return startToolRound(runtime, request, message, calls, context);
 	}
 	if (message.stopReason === "stop" || message.stopReason === "length" || message.stopReason === "toolUse") {
@@ -991,7 +998,10 @@ async function concludeAnswer(
 		const user = { role: "user", content: continues, timestamp: runtime.now() } as const;
 		await tx.appendEntry(UserEntry, conversationId, { model: [user] });
 		// The continuation starts the run's turn count over: bounding `onYield` loops is the extension's job.
-		if (live.run?.taskId === runtime.taskId) live.run.turns = 0;
+		if (live.run?.taskId === runtime.taskId) {
+			live.run.turns = 0;
+			delete live.run.truncatedRounds;
+		}
 		handOver(live, runtime.taskId, await createGeneration(tx, conversationId));
 		delete live.generation;
 		return result;
@@ -1156,8 +1166,9 @@ function takesContinuation(continuation: UserInput | undefined, boundary: Bounda
 /**
  * Append the tool-calling answer and start its tool round in one commit (spec §8.3). Every call gets a tool task owned by
  * the generation, in call order, only the first one now when the round is sequential; a call to a tool the request did
- * not offer is flagged, and its task settles `tool_unavailable`. The generation then waits for them in its `tools`
- * phase, keeping the run.
+ * not offer is flagged, and its task settles `tool_unavailable`. No call of an answer cut off at its output limit runs:
+ * its arguments may be incomplete, even when they are valid, so its task settles `truncated_call`. The generation then
+ * waits for them in its `tools` phase, keeping the run.
  */
 async function startToolRound(
 	runtime: Runtime,
@@ -1172,12 +1183,15 @@ async function startToolRound(
 	const offered = new Set(getCurrentTools(messages).map((tool) => tool.name));
 	// Read as the round starts; a tool is resolved as its tool task resolves it.
 	const tools = (await runtime.agent(context)).tools;
+	const truncated = message.stopReason === "length";
+	// Calls that do not run need no order.
 	const sequential =
-		runtime.settings.toolExecution === "sequential" ||
-		calls.some(
-			(call) =>
-				offered.has(call.name) && tools.find((tool) => tool.name === call.name)?.executionMode === "sequential",
-		);
+		!truncated &&
+		(runtime.settings.toolExecution === "sequential" ||
+			calls.some(
+				(call) =>
+					offered.has(call.name) && tools.find((tool) => tool.name === call.name)?.executionMode === "sequential",
+			));
 	await runtime.commit(async (tx): Promise<Next> => {
 		const live = await tx.doc(LiveDoc, conversationId);
 		const entry = await appendAssistant(tx, conversationId, message);
@@ -1191,7 +1205,10 @@ async function startToolRound(
 				slots.push({ callId: call.id, name: call.name, status: "pending", ...unoffered });
 				continue;
 			}
-			const taskId = await createToolTask(tx, runtime, entry.id, call.id, unoffered.unoffered);
+			const taskId = await createToolTask(tx, runtime, entry.id, call.id, {
+				...unoffered,
+				...(truncated && offered.has(call.name) ? { truncated } : {}),
+			});
 			tools.push(taskId);
 			slots.push({ callId: call.id, name: call.name, taskId, status: "pending", ...unoffered });
 		}
@@ -1200,6 +1217,8 @@ async function startToolRound(
 		if (live.run?.taskId === runtime.taskId) {
 			// A tool round is one turn of the run (`AgentState.maxTurns`).
 			live.run.turns += 1;
+			if (truncated) live.run.truncatedRounds = (live.run.truncatedRounds ?? 0) + 1;
+			else delete live.run.truncatedRounds;
 			// A run its boundary started without placing anything, as a continue after an answer, begins here.
 			live.run.first ??= entry.id;
 		}
@@ -1242,10 +1261,16 @@ async function roundSlots(
 }
 
 /**
+ * Rounds in a row whose answer was cut off at its output limit that end the run: each may cost a full output budget, so
+ * the model gets one chance to make its calls again.
+ */
+const MAX_TRUNCATED_ROUNDS = 2;
+
+/**
  * End a tool round: apply its controls, append a `handoff`'s reset, and then end the run at the final boundary
  * (`terminate`, asked by every call or by an `afterTools` task), end it like a failure at the conversation's turn limit
- * (`turn_limit`), end it at a queued reset, or hand it to the next generation at the `postTools` boundary, in the
- * handoff's new context when there is one (spec §8.5).
+ * (`turn_limit`) or after answers cut off in a row (`output_limit`), end it at a queued reset, or hand it to the next
+ * generation at the `postTools` boundary, in the handoff's new context when there is one (spec §8.5).
  */
 async function endToolRound(
 	runtime: Runtime,
@@ -1290,23 +1315,28 @@ async function endToolRound(
 			boundary.head = entry.id;
 			last = entry.id;
 		}
-		const turns = live.run?.taskId === runtime.taskId ? live.run.turns : 0;
+		const { turns, truncatedRounds = 0 } = live.run?.taskId === runtime.taskId ? live.run : { turns: 0 };
+		const turnLimit = maxTurns !== undefined && turns >= maxTurns;
 		const held = afterRun ? holdRun(tx, live, runtime, { reason: "terminate", answer: assistant, last }) : undefined;
 		if (held !== undefined) return held;
 		if (terminate) {
 			const { users, first } = await applyBoundary(tx, boundary, "final", now);
 			endRun(tx, live, runtime.taskId, { status: "done", answer: assistant });
 			if (users.length > 0) await startRun(tx, conversationId, live, { inputs: users, first });
-		} else if (maxTurns !== undefined && turns >= maxTurns) {
-			// The turn limit ends the run like a failure: `afterFailedRun` decides the queued items, and a continue resumes
+		} else if (turnLimit || truncatedRounds >= MAX_TRUNCATED_ROUNDS) {
+			// Either limit ends the run like a failure: `afterFailedRun` decides the queued items, and a continue resumes
 			// it on the round's results. The table was read for the boundary already, before any write.
 			const policy = runtime.settings.afterFailedRun;
 			const failure = { policy, ...(policy === "continue" ? { boundary } : {}) };
-			await endFailedRun(tx, runtime, live, failure, {
-				status: "unanswered",
-				reason: "turn_limit",
-				detail: turns === 1 ? "1 turn" : `${turns} turns`,
-			});
+			await endFailedRun(
+				tx,
+				runtime,
+				live,
+				failure,
+				turnLimit
+					? { status: "unanswered", reason: "turn_limit", detail: turns === 1 ? "1 turn" : `${turns} turns` }
+					: { status: "unanswered", reason: "output_limit" },
+			);
 		} else {
 			const { users, first, reset } = await applyBoundary(tx, boundary, "postTools", now);
 			if (reset) {

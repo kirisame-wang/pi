@@ -201,16 +201,17 @@ describe("continue", () => {
 	});
 
 	// #11043
-	it("continues an answer with tool calls cut off at its output limit, which ends in their missing results", async () => {
+	it("continues a run ended by answers with tool calls cut off at their output limit, on their error results", async () => {
 		const setup = chatSetup();
 		const seen: Message["role"][][] = [];
-		setup.faux.setResponses([
-			fauxAssistantMessage([fauxText("calling"), fauxToolCall("echo", {}, { id: "c1" })], { stopReason: "length" }),
-			answering("resumed", seen),
-		]);
+		const cutOff = (id: string) =>
+			fauxAssistantMessage([fauxText("calling"), fauxToolCall("echo", {}, { id })], { stopReason: "length" });
+		setup.faux.setResponses([cutOff("c1"), cutOff("c2"), answering("resumed", seen)]);
 		const { harness, root } = await openChat(new MemoryStorage(), setup);
-		// The run answered: a cut-off answer is an answer, and its calls never ran.
-		expect((await (await root.submit({ type: "input", content: "go" }, context)).wait(context)).status).toBe("done");
+		expect(await (await root.submit({ type: "input", content: "go" }, context)).wait(context)).toMatchObject({
+			status: "unanswered",
+			reason: "output_limit",
+		});
 		const settled = await (await root.submit({ type: "continue" }, context)).wait(context);
 		expect(await answerText(root, settled)).toBe("resumed");
 		expect(seen.at(-1)?.slice(-2)).toEqual(["assistant", "toolResult"]);
